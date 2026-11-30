@@ -766,6 +766,167 @@ For real low-power operation, remove the power LED and the regulator and power t
 | USB pull-up (R10) | ~2 mA when USB connected | Disconnect USB for battery operation |
 | STM32 in Stop mode | ~14 uA | Already optimized |
 
+## Exercises
+
+<InArticleAd />
+
+
+The exercises use this lesson's power budget: the charge of one cycle is the sum of current times time, the average current is that charge divided by the cycle length, and the life is the capacity divided by the average. Stop mode draws 14 µA, the RTC counts seconds from its prescaler, and the W25Q32 holds 4 MB in 4 KB sectors. An answer box takes hex (0x...) or decimal.
+
+### Exercise 1: A pump room logger on two AA cells
+
+A temperature and vibration logger in a pump room runs on two lithium AA cells (3,000 mAh). It wakes once a minute for 120 ms at 15 mA to read the sensors and write the flash. The board is a custom one: an MCP1700 regulator, the flash in power-down and the BME280 asleep. The first prototype used a Blue Pill as it comes, with its power LED and AMS1117 regulator.
+
+```text title="Exercise 1: current against time"
+ 15 mA  |#              |#
+        |#              |#
+ 16 uA  |#______________|#_____
+        0   120 ms     60 s
+```
+
+**Given:**
+- Awake 15 mA for 120 ms; cycle 60 s
+- Asleep: STM32 Stop 14 µA, MCP1700 1.6 µA, W25Q32 power-down 0.1 µA, BME280 sleep 0.1 µA
+- Blue Pill extra: about 7 mA all the time (LED and regulator)
+- Capacity 3,000 mAh
+
+**Find:** the sleep current, the average current, the life in years, and the life of the Blue Pill prototype in days.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Sleep current.** $14 + 1.6 + 0.1 + 0.1 = 15.8$ µA. ✅
+
+2. **Charge of one cycle.** $15{,}000 \times 0.12 + 15.8 \times 59.88 = 1{,}800 + 946 = 2{,}746$ µA s. ✅
+
+3. **Average and life.** $2{,}746 / 60 = 45.8$ µA; $3{,}000{,}000 / 45.8 = 65{,}500$ h $= 7.48$ years. ✅
+
+4. **The prototype.** The 7 mA runs all the time: $(1{,}800 + 7{,}015.8 \times 59.88) / 60 = 7{,}032$ µA, and $3{,}000 / 7.03 = 427$ h $= 17.8$ days. ✅
+
+5. **Answer and check.** <span data-check="15.8" data-unit="µA" data-label="Sleep current" /> <span data-check="45.8" data-unit="µA" data-label="Average current" /> <span data-check="7.48" data-unit="years" data-label="Life" /> <span data-check="17.8" data-unit="days" data-label="Life of the Blue Pill prototype" /> Here the wake is 66 percent of the charge: a shorter wake gains more than a lower sleep current. On the Blue Pill as it comes, the board's own parts decide everything. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 2: The RTC when the 32 kHz crystal fails
+
+The RTC prescaler divides its clock down to one count a second. A logger whose 32.768 kHz crystal (LSE) does not start falls back to the internal LSI, nominally 40 kHz. On one board the LSI really runs at 36.2 kHz.
+
+**Given:**
+- Prescaler register `PRL` = clock / 1 Hz minus 1
+- LSE 32,768 Hz; LSI 40,000 Hz nominal, 36,200 Hz measured
+- Log interval: 60 RTC seconds
+
+**Find:** `PRL` for the LSE and for the LSI, the real time between two log entries on that board, and the clock error after one day.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **`PRL` with the LSE.** $32{,}768 - 1 = 32{,}767 = \text{0x7FFF}$. ✅
+
+2. **`PRL` with the LSI.** $40{,}000 - 1 = 39{,}999 = \text{0x9C3F}$. ✅
+
+3. **Real interval.** One RTC second lasts $40{,}000 / 36{,}200 = 1.105$ s, so a log interval is $60 \times 1.105 = 66.3$ s. ✅
+
+4. **Error after a day.** The RTC counts $86{,}400 / 1.105 = 78{,}192$ seconds in a real day: it is 8,208 s, 2.28 hours, behind. ✅
+
+5. **The code.** Note which clock runs the RTC, so the data can be corrected later:
+
+   ```c
+   uint16_t prl = lse_ok ? 32767 : 39999;
+   RTC->PRLH = prl >> 16;  RTC->PRLL = prl & 0xFFFF;
+   BKP->DR3 = lse_ok;      /* stored beside the write pointer */
+   ```
+   ✅
+
+6. **Answer and check.** <span data-check="32767" data-tol="0.5" data-label="PRL with the LSE (hex is fine)" /> <span data-check="39999" data-tol="0.5" data-label="PRL with the LSI (hex is fine)" /> <span data-check="66.3" data-unit="s" data-label="Real time between entries" /> <span data-check="2.28" data-unit="h" data-label="Clock error after one day" /> This is the "far from 60" of the lesson's check. The LSI can be measured against the HSE with a timer and `PRL` set from that measurement. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 3: Flash space and wear for a pump monitor
+
+A pump monitor logs a 32-byte entry (time, vibration RMS, temperatures, current) every 10 s to the W25Q32. The write pointer returns to the start when the chip is full, and each sector is erased just before its first entry. A sector survives about 100,000 erases.
+
+**Given:**
+- Flash 4 MB = 4,194,304 bytes; sector 4,096 bytes; page 256 bytes
+- Entry 32 bytes every 10 s
+- 100,000 erase cycles for each sector
+
+**Find:** the entries in one sector, the days of data the chip holds, the time between two sector erases, and the years until the sectors wear out.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Entries a sector.** $4{,}096 / 32 = 128$; a page holds 8, so an entry never crosses a page. ✅
+
+2. **Days of data.** $4{,}194{,}304 / 32 = 131{,}072$ entries, $131{,}072 \times 10 / 86{,}400 = 15.2$ days. ✅
+
+3. **Erase interval.** One sector every $128 \times 10 = 1{,}280$ s $= 21.3$ minutes. ✅
+
+4. **Wear.** Each sector is erased once in each 15.2 days, about 24 times a year: $100{,}000 / 24.1 = 4{,}150$ years. Wear is no concern; the 15 days of history are the real limit, so send the data out before it is written over. ✅
+
+5. **Answer and check.** <span data-check="128" data-tol="0" data-label="Entries in one sector" /> <span data-check="15.2" data-unit="days" data-label="Days of data" /> <span data-check="21.3" data-unit="min" data-label="Time between sector erases" /> <span data-check="4150" data-unit="years" data-label="Years until wear-out" /> Wear becomes a concern only when one place is erased again and again, for example a settings sector rewritten at every wake. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 4: A watchdog that keeps running in Stop mode
+
+The production checklist adds the independent watchdog. On the STM32F103 the IWDG cannot be stopped once started, and it keeps counting on the LSI in Stop mode. The logger sleeps 60 s between wakes.
+
+```text title="Exercise 4: wakes and watchdog"
+ wake: log    feed   feed   feed   log
+       |------|------|------|------|
+       0     15     30     45     60 s
+```
+
+**Given:**
+- Longest IWDG timeout: prescaler 256, `RLR` 4,095; LSI 40 kHz nominal, up to 60 kHz
+- Timeout = (`RLR` + 1) × prescaler / f_LSI
+- A wake only to feed the watchdog: 0.5 ms at 3 mA (on the 8 MHz HSI, no clock change)
+
+**Find:** the longest timeout at 40 kHz and at 60 kHz, a feed interval that divides the minute, and the extra average current of the feed wakes.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Longest timeout.** $4{,}096 \times 256 / 40{,}000 = 26.2$ s; at 60 kHz only 17.5 s. A 60 s sleep is far too long: the logger would reset at every sleep. ✅
+
+2. **Feed interval.** Under 17.5 s and dividing 60 s: 15 s. The RTC alarm now fires every 15 s; every fourth wake logs, the other three only feed. ✅
+
+3. **Extra current.** One feed wake is $3{,}000 \times 0.0005 = 1.5$ µA s; three a minute: $4.5 / 60 = 0.075$ µA. ✅
+
+4. **The code.**
+
+   ```c
+   rtc_set_alarm_relative(15);
+   enter_stop_mode();
+   IWDG->KR = 0xAAAA;                 /* feed at every wake */
+   if (++wakes % 4 == 0) {            /* every 60 s */
+       clock_init();
+       log_one_entry();
+   }
+   ```
+   ✅
+
+5. **Answer and check.** <span data-check="26.2" data-unit="s" data-label="Longest timeout at 40 kHz" /> <span data-check="17.5" data-unit="s" data-label="Longest timeout at 60 kHz" /> <span data-check="15" data-unit="s" data-label="Feed interval" /> <span data-check="0.075" data-unit="µA" data-label="Extra average current" /> The watchdog costs less than 0.2 percent of the 45.8 µA average of a 60 s logger, and a hung logger now restarts by itself. ✅
+
+</Steps>
+
+</details>
+
 ## What You Have Learned
 
 <InArticleAd />
