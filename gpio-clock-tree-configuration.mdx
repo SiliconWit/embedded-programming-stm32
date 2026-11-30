@@ -475,6 +475,170 @@ Open a serial terminal at 115200 baud and the menu appears. Turning the encoder 
 
 A redraw takes about 16 ms (188 characters at 115200 baud) and the encoder is not read meanwhile, so a fast spin can lose steps. The timer's encoder mode in the next lesson counts in hardware.
 
+## Exercises
+
+<InArticleAd />
+
+
+The exercises use this lesson's registers: 4 bits a pin in `CRL` (pins 0 to 7) and `CRH` (pins 8 to 15), as CNF then MODE, with 0x4 (input floating) after reset; the clock enable bits in `RCC->APB2ENR` and `RCC->APB1ENR`; and `BRR` = bus clock / baud rate, rounded. An answer box takes hex (0x...) or decimal.
+
+### Exercise 1: The pins of a conveyor panel
+
+A conveyor control panel reads four limit switches and drives one relay. Each switch closes to GND, so the inputs need pull-ups. The relay coil is switched by a transistor whose base resistor PA8 drives; slow edges are fine. PA9 and PA10 carry the serial link to the panel PC.
+
+```text title="Exercise 1: panel wiring"
+ LS1..LS4 to GND --> PA0..PA3 (pull-up)
+ PA8 --[1k]--> transistor --> relay coil
+ PA9  TX --> PC adapter RX
+ PA10 RX <-- PC adapter TX
+```
+
+**Given:**
+- PA0 to PA3: input with pull-up (MODE 00, CNF 10); PA4 to PA7 unused, left at reset (0x4)
+- PA8: output push-pull, 2 MHz (MODE 10, CNF 00)
+- PA9: alternate function push-pull, 50 MHz (0xB); PA10: input floating (0x4); PA11 to PA15 left at reset
+
+**Find:** the values of `GPIOA->CRL`, `GPIOA->CRH` and the bits to set in `GPIOA->ODR`.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **One nibble per pin.** Pull-up input: CNF 10, MODE 00, binary 1000 = 0x8. Output push-pull at 2 MHz: 0010 = 0x2. ✅
+
+2. **`CRL`.** Pins 7 to 0 from the left: 4, 4, 4, 4, 8, 8, 8, 8, so `CRL` = 0x4444_8888. ✅
+
+3. **`CRH`.** Pins 15 to 8 from the left: 4, 4, 4, 4, 4, 4 (PA10), B (PA9), 2 (PA8), so `CRH` = 0x4444_44B2. ✅
+
+4. **Pull direction.** A 1 in the pin's `ODR` bit chooses pull-up: bits 0 to 3, value 0x000F. ✅
+
+5. **The code.** Whole-register writes are safe here because every pin of the port is decided:
+
+   ```c
+   RCC->APB2ENR |= RCC_APB2ENR_IOPAEN;
+   GPIOA->CRL = 0x44448888;     /* PA0..PA3 pull inputs */
+   GPIOA->CRH = 0x444444B2;     /* PA8 relay, PA9 TX, PA10 RX */
+   GPIOA->ODR |= 0x000F;        /* pull-UP on PA0..PA3 */
+   ```
+   ✅
+
+6. **Answer and check.** <span data-check="1145342088" data-tol="0.5" data-label="GPIOA CRL (hex is fine)" /> <span data-check="1145324722" data-tol="0.5" data-label="GPIOA CRH (hex is fine)" /> <span data-check="15" data-tol="0" data-label="ODR bits to set (hex is fine)" /> Read the values back in GDB with `x/2xw 0x40010800` (CRL, then CRH). A switch that reads 0 when open means its `ODR` bit is 0 and the pin pulls down. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 2: Clock enables for a packaging line node
+
+A node on a packaging line uses GPIO ports A, B and C, USART1 for its local display, ADC1 for a load cell amplifier, AFIO for a pin remap, TIM2 and TIM3 for a motor and an encoder, USART2 for an RS-485 link and I2C1 for a sensor. Write each enable register in one line.
+
+**Given:**
+- `APB2ENR`: AFIO bit 0, IOPA bit 2, IOPB bit 3, IOPC bit 4, ADC1 bit 9, USART1 bit 14
+- `APB1ENR`: TIM2 bit 0, TIM3 bit 1, USART2 bit 17, I2C1 bit 21
+
+**Find:** the values to OR into `RCC->APB2ENR` and `RCC->APB1ENR`.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **`APB2ENR`.** $2^0 + 2^2 + 2^3 + 2^4 + 2^9 + 2^{14} = 1 + 4 + 8 + 16 + 512 + 16{,}384 = 16{,}925 = \text{0x421D}$. ✅
+
+2. **`APB1ENR`.** $2^0 + 2^1 + 2^{17} + 2^{21} = 2{,}228{,}227 = \text{0x0022\_0003}$. ✅
+
+3. **The code.**
+
+   ```c
+   RCC->APB2ENR |= RCC_APB2ENR_AFIOEN | RCC_APB2ENR_IOPAEN | RCC_APB2ENR_IOPBEN
+                 | RCC_APB2ENR_IOPCEN | RCC_APB2ENR_ADC1EN | RCC_APB2ENR_USART1EN;  /* 0x421D */
+   RCC->APB1ENR |= RCC_APB1ENR_TIM2EN | RCC_APB1ENR_TIM3EN
+                 | RCC_APB1ENR_USART2EN | RCC_APB1ENR_I2C1EN;                     /* 0x00220003 */
+   ```
+   ✅
+
+4. **Answer and check.** <span data-check="16925" data-tol="0.5" data-label="APB2ENR bits (hex is fine)" /> <span data-check="2228227" data-tol="0.5" data-label="APB1ENR bits (hex is fine)" /> The split follows the bus: everything on 72 MHz APB2 in one register, everything on 36 MHz APB1 in the other. A peripheral missing here reads 0 and ignores writes, with no error. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 3: An encoder on a conveyor roller
+
+A small conveyor reports belt travel with a 100-step encoder on an idler roller of 50 mm diameter. The program polls CLK and DT as in this lesson, and accepts a fall of CLK only after 2 ms of steady high. The CLK signal is high for half of each step.
+
+```text title="Exercise 3: CLK at belt speed"
+ CLK ~~~~|____|~~~~|____|~~~~
+         ^ fall    ^ fall
+     |<-- one step -->|
+```
+
+**Given:**
+- Encoder 100 falls of CLK a turn; roller diameter 50 mm
+- Belt speed 0.5 m/s
+- Debounce rule: CLK high for at least 2 ms before a fall counts
+- One menu redraw blocks the loop for 16.3 ms
+
+**Find:** the falls of CLK a second, the time CLK stays high, and the highest belt speed the 2 ms rule can follow.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Roller speed.** One turn moves the belt $\pi \times 0.05 = 0.157$ m: $0.5 / 0.157 = 3.18$ turns a second. ✅
+
+2. **Falls a second.** $3.18 \times 100 = 318.3$, one every 3.14 ms. ✅
+
+3. **High time.** Half a step: 1.57 ms. That is shorter than 2 ms, so the debounce rule rejects every step and the count stays at zero while the belt runs. ✅
+
+4. **Highest belt speed.** High for 2 ms means a step of at least 4 ms, 250 falls a second: $250 / 100 \times 0.157 = 0.393$ m/s. ✅
+
+5. **The redraw.** At 0.5 m/s, $0.0163 \times 318.3 = 5.2$ steps pass during one redraw, so polling loses steps even with a shorter debounce. The timer's encoder mode counts them in hardware. ✅
+
+6. **Answer and check.** <span data-check="318.3" data-unit="1/s" data-label="Falls of CLK a second" /> <span data-check="1.57" data-unit="ms" data-label="Time CLK stays high" /> <span data-check="0.393" data-unit="m/s" data-label="Highest belt speed" /> A debounce made for a hand-turned knob (a few steps a second) is far too slow for a machine. Industrial encoders have clean electronic outputs and need no 2 ms rule. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 4: Baud rates for an RS-485 meter link
+
+A panel meter on an RS-485 line speaks Modbus at 9,600 or 19,200 baud. It is wired to USART2, which is on APB1 at 36 MHz. For service work the same port is set to 115,200 baud. A UART link works when the two ends differ by under about 2 percent.
+
+**Given:**
+- USART2 clock 36 MHz (APB1); `BRR` = clock / baud, a whole number
+- Baud rates 9,600, 19,200 and 115,200
+
+**Find:** `BRR` for 9,600 and 19,200 baud, and the baud error at 115,200.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **9,600 baud.** $36{,}000{,}000 / 9{,}600 = 3{,}750$ exactly: `BRR` = 0xEA6, no error. ✅
+
+2. **19,200 baud.** $36{,}000{,}000 / 19{,}200 = 1{,}875$ exactly: `BRR` = 0x753. ✅
+
+3. **115,200 baud.** $36{,}000{,}000 / 115{,}200 = 312.5$. Either 312 or 313: $36{,}000{,}000 / 312 = 115{,}385$, so the error is $+0.16$ percent (313 gives $-0.16$). Far inside 2 percent. ✅
+
+4. **The code.**
+
+   ```c
+   RCC->APB1ENR |= RCC_APB1ENR_USART2EN;
+   USART2->BRR = 36000000 / 9600;      /* 3750 = 0xEA6 */
+   USART2->CR1 = USART_CR1_UE | USART_CR1_TE | USART_CR1_RE;
+   ```
+   Take the clock from the bus the UART sits on: USART1 divides 72 MHz (625 for 115,200), USART2 and USART3 divide 36 MHz. ✅
+
+5. **Answer and check.** <span data-check="3750" data-tol="0.5" data-label="BRR for 9600 baud (hex is fine)" /> <span data-check="1875" data-tol="0.5" data-label="BRR for 19200 baud (hex is fine)" /> <span data-check="0.16" data-unit="%" data-tol="0.01" data-label="Baud error at 115200" /> Writing USART1's 625 into USART2 gives $36{,}000{,}000 / 625 = 57{,}600$ baud: exactly half, a clear sign of the wrong bus clock. ✅
+
+</Steps>
+
+</details>
+
 ## What You Have Learned
 
 <InArticleAd />
