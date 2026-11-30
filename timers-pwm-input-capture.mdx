@@ -460,7 +460,7 @@ PA0 carries only the signal: a pin gives about 8 mA at most, and the SG90 draws 
 3. Pull that wire: `period_us()` gives 0 within 60 ms, not the last 20000.
 
 :::tip[Instrument it]
-Input capture and the encoder interface also measure. With a Hall sensor or optical pickup, input capture is a tachometer that reads 0 when the shaft stops; an encoder on a shaft gives position and direction, so firmware can confirm an axis reached its target. The [STM32](/education/sensor-actuator-interfacing-stm32/) closes that loop itself and can [stream](/education/iot-systems/) speed and position to a broker you run, or to [siliconwit.io](https://siliconwit.io), our monitoring service, where drift, slip or a stalled axis shows in the record; it works with any MQTT client.
+Input capture and the encoder interface also measure. With an A3144 Hall sensor facing a magnet on a shaft, input capture is a tachometer that reads zero when the shaft stops; a quadrature encoder on a motor shaft gives position and direction, so the firmware can confirm an axis reached its target. The STM32 closes that loop itself, and the speed and position error over time show drift, slip or a stalling axis. Any broker you run can keep those values; [siliconwit.io](https://siliconwit.io), our monitoring service, keeps them as a record and alerts when the error grows.
 :::
 
 ## What You Have Learned
