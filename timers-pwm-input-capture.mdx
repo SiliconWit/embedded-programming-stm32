@@ -463,6 +463,172 @@ PA0 carries only the signal: a pin gives about 8 mA at most, and the SG90 draws 
 Input capture and the encoder interface also measure. With an A3144 Hall sensor facing a magnet on a shaft, input capture is a tachometer that reads zero when the shaft stops; a quadrature encoder on a motor shaft gives position and direction, so the firmware can confirm an axis reached its target. The STM32 closes that loop itself, and the speed and position error over time show drift, slip or a stalling axis. Any broker you run can keep those values; [siliconwit.io](https://siliconwit.io), our monitoring service, keeps them as a record and alerts when the error grows.
 :::
 
+## Exercises
+
+<InArticleAd />
+
+
+The exercises use this lesson's timer rules: the timers count from 72 MHz, the counter clock is 72 MHz / (`PSC` + 1), an up-counting period is (`ARR` + 1) counts, and a 16-bit difference of two counter values stays correct across one return to 0. An answer box takes hex (0x...) or decimal.
+
+### Exercise 1: Centre-aligned PWM for a DC motor drive
+
+An H-bridge drives a 24 V DC motor on a conveyor. TIM1 makes its PWM at 20 kHz in centre-aligned mode: the counter runs up to `ARR` and back down to 0, and the pin is high while the counter is below `CCR1`. Each pulse is then symmetric about the moment the counter turns at 0, which keeps the current ripple even and gives a fixed moment, the turn of the counter, at which to sample the motor current.
+
+```text title="Exercise 1: centre-aligned counting"
+ ARR     /\      /\
+ CCR1 --/--\----/--\--
+       /    \  /    \
+ out  ~|____|~~|____|~
+```
+
+**Given:**
+- Timer clock 72 MHz; `PSC = 0`; centre-aligned mode: one period = 2 × `ARR` counts
+- PWM frequency 20 kHz; duty 65 percent
+
+**Find:** `ARR`, `CCR1`, the on time in each period, and the resolution in bits.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **`ARR`.** One period is $72{,}000{,}000 / 20{,}000 = 3{,}600$ counts, up and down, so `ARR` = 1,800. ✅
+
+2. **`CCR1`.** The pin is high while the counter is below `CCR1` on both slopes, so the duty is `CCR1` / `ARR`: $0.65 \times 1{,}800 = 1{,}170$. ✅
+
+3. **On time.** $0.65 \times 50 = 32.5$ µs in each 50 µs period. ✅
+
+4. **Resolution.** 1,800 duty steps, $\log_2 1{,}800 = 10.8$ bits: half the steps of edge-aligned PWM at the same frequency (`ARR` = 3,599). ✅
+
+5. **The code.** TIM1 is an advanced timer: its outputs stay off until the main output enable (`MOE`) is set.
+
+   ```c
+   TIM1->PSC  = 0;
+   TIM1->ARR  = 1800;
+   TIM1->CCR1 = 1170;                         /* 65 % */
+   TIM1->CCMR1 |= (0x6 << 4) | TIM_CCMR1_OC1PE;
+   TIM1->CCER  |= TIM_CCER_CC1E;
+   TIM1->CR1   |= TIM_CR1_CMS_0 | TIM_CR1_ARPE;  /* centre-aligned mode 1 */
+   TIM1->BDTR  |= TIM_BDTR_MOE;
+   TIM1->CR1   |= TIM_CR1_CEN;
+   ```
+   ✅
+
+6. **Answer and check.** <span data-check="1800" data-tol="0" data-label="ARR" /> <span data-check="1170" data-tol="0" data-label="CCR1" /> <span data-check="32.5" data-unit="µs" data-label="On time" /> <span data-check="10.8" data-unit="bits" data-tol="0.05" data-label="Resolution" /> 0.056 percent a step is far finer than a motor can feel. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 2: Belt speed from a quadrature encoder
+
+The conveyor motor carries a 500-line quadrature encoder on its shaft and drives the belt roller through a 10:1 gearbox. TIM3 counts in encoder mode 3, and the control loop reads `CNT` every 10 ms. Between two reads the counter passed its top and started again from 0.
+
+**Given:**
+- 500 lines; mode 3 counts every edge of both signals
+- Read interval 10 ms; reads: `CNT` = 65,400, then `CNT` = 276
+- Gearbox 10:1; belt roller diameter 80 mm
+
+**Find:** the counts in the interval, the motor speed in rpm, and the belt speed.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Counts a turn.** Mode 3 gives 4 counts a line: $4 \times 500 = 2{,}000$ counts a turn. ✅
+
+2. **Counts in 10 ms.** The 16-bit difference: $(276 - 65{,}400) \bmod 65{,}536 = 412$ counts. A plain subtraction would give $-65{,}124$, a huge speed backward. ✅
+
+3. **Motor speed.** $412 / 2{,}000 / 0.01 = 20.6$ turns a second, $1{,}236$ rpm. ✅
+
+4. **Belt speed.** The roller turns $20.6 / 10 = 2.06$ times a second: $2.06 \times \pi \times 0.08 = 0.518$ m/s. ✅
+
+5. **The code.**
+
+   ```c
+   static uint16_t last;
+   uint16_t now = TIM3->CNT;
+   int16_t d = (int16_t)(now - last);        /* 412, also across the wrap */
+   last = now;
+   float rpm = d * 60.0f / (2000 * 0.010f);  /* 1236 */
+   ```
+   ✅
+
+6. **Answer and check.** <span data-check="412" data-tol="0" data-label="Counts in 10 ms" /> <span data-check="1236" data-unit="rpm" data-label="Motor speed" /> <span data-check="0.518" data-unit="m/s" data-label="Belt speed" /> The signed 16-bit difference is right while fewer than 32,768 counts pass between reads, which allows up to 98,000 rpm here: no motor comes near. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 3: A pump tachometer that also reads slow speeds
+
+A Hall sensor faces two magnets on a pump shaft, so each turn gives two rising edges on PB6. TIM4 captures them as in this lesson (1 MHz counter, a gap of 60 ms or more reads as "not known"). The pump runs at a few thousand rpm, but the operators also want to see it coast down to 100 rpm after a stop.
+
+```text title="Exercise 3: two captures"
+ Hall  _|~|_______|~|_______
+        ^         ^
+      61,250     3,710  (CNT)
+ CNT  /|  /|  /|  /  wraps at 65,535
+```
+
+**Given:**
+- Two pulses a turn; counter 1 MHz, 16-bit
+- Captures: 61,250, then 3,710 (the counter wrapped between them)
+- Lowest speed wanted: 100 rpm
+
+**Find:** the speed now, the lowest speed the lesson's settings read, and a `PSC` that reads down to 100 rpm.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Pulse period.** $(3{,}710 - 61{,}250) \bmod 65{,}536 = 7{,}996$ counts $= 7.996$ ms. ✅
+
+2. **Speed.** One turn is two pulses, 15.99 ms: $60 / 0.01599 = 3{,}752$ rpm. ✅
+
+3. **Lowest speed with the lesson's settings.** A pulse period must be under 60 ms, a turn under 120 ms: $60 / 0.12 = 500$ rpm. Below that the display reads 0 while the pump still turns. ✅
+
+4. **A new prescaler.** At 100 rpm a pulse comes every $60 / 100 / 2 = 0.3$ s. The 65,536 counts must last longer: a count of at least $0.3 / 65{,}536 = 4.58$ µs. `PSC` = 359 gives 5 µs and a range of 327.7 ms. Raise the "not known" gap to 320 ms with it. ✅
+
+5. **Resolution kept.** At 3,752 rpm a pulse is now $7{,}996 / 5 = 1{,}599$ counts, one count is 0.06 percent of the speed: still fine. ✅
+
+6. **Answer and check.** <span data-check="3752" data-unit="rpm" data-label="Speed now" /> <span data-check="500" data-unit="rpm" data-label="Lowest speed, lesson settings" /> <span data-check="359" data-tol="0" data-label="New PSC" /> The longest period a 16-bit capture can measure is 65,536 counts; pick the count length from the slowest signal, then check the resolution at the fastest. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 4: A valve actuator on a 100 Hz signal
+
+A small rotary valve actuator takes the same pulse widths as the servo (0.5 ms for 0 degrees, 2.5 ms for 180 degrees) but accepts a new pulse every 10 ms, so it reacts twice as fast. TIM2 keeps its 1 µs count.
+
+**Given:**
+- Counter 1 MHz (`PSC` = 71); period 10 ms
+- Lesson formula: `CCR1 = 500 + (angle × 2000) / 180`, whole numbers (C integer division)
+
+**Find:** `ARR`, `CCR1` for 45 degrees and for 120 degrees, and the angle step of one count.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **`ARR`.** 10 ms at 1 µs a count is 10,000 counts: `ARR` = 9,999. ✅
+
+2. **45 degrees.** $500 + 90{,}000 / 180 = 1{,}000$: a 1.0 ms pulse. ✅
+
+3. **120 degrees.** $500 + 240{,}000 / 180 = 500 + 1{,}333 = 1{,}833$ (the 0.33 is cut). The duty is $1{,}833 / 10{,}000 = 18.3$ percent. ✅
+
+4. **Step size.** 2,000 counts cover 180 degrees: 0.09 degrees a count, finer than the valve's own gears. ✅
+
+5. **Answer and check.** <span data-check="9999" data-tol="0" data-label="ARR" /> <span data-check="1000" data-tol="0" data-label="CCR1 for 45 degrees" /> <span data-check="1833" data-tol="0" data-label="CCR1 for 120 degrees" /> <span data-check="0.09" data-unit="degrees" data-tol="0.001" data-label="Angle step of one count" /> Only `ARR` changed: the actuator reads the pulse width, not the duty, so `servo_set_angle()` stays as it is. ✅
+
+</Steps>
+
+</details>
+
 ## What You Have Learned
 
 <InArticleAd />
