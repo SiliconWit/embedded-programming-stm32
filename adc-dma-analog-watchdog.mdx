@@ -519,6 +519,186 @@ int main(void) {
 Put the analog output of a current sensor, such as an SCT-013 clamp on a pump motor's supply through a burden resistor, or a vibration sensor on its housing, on the watched channel, and the limit is checked on every conversion with no processor work. The STM32 acts locally on that limit, for example by opening a relay, because a protective action must not wait for a network; clamp-on current sensors go around the insulated conductor, and any wiring inside a mains panel is work for a licensed electrician. Send each watchdog event and the current trend so a person sees them too: any broker you run works, and [siliconwit.io](https://siliconwit.io), our monitoring service, keeps the events as a record with alerts.
 :::
 
+## Exercises
+
+<InArticleAd />
+
+
+The exercises use this lesson's ADC: a 12 MHz ADC clock, a conversion of (sample time + 12.5) clock cycles, codes from 0 to 4095 with code = V / 3.3 × 4096 at a 3.3 V supply, and Vrefint at 1.20 V. An answer box takes hex (0x...) or decimal.
+
+### Exercise 1: The shortest sample time for a vibration sensor
+
+A vibration sensor on a pump bearing gives an analog signal through a 10 kΩ output resistor. Two such channels are scanned. The sample capacitor inside the ADC must charge through that resistor to within half a step of 12 bits, or the reading is low. The datasheet gives the largest source resistance for a sample time $T_s$ as below.
+
+**Given:**
+- ADC clock 12 MHz; sample times 1.5, 7.5, 13.5, 28.5, 41.5, 55.5, 71.5, 239.5 cycles
+- $R_{max} = \dfrac{T_s}{C_{ADC} \ln(2^{14})} - R_{ADC}$ with $C_{ADC} = 8$ pF, $R_{ADC} = 1$ kΩ
+- Source resistance 10 kΩ; two channels in a continuous scan
+
+**Find:** the largest source resistance at 7.5 and at 13.5 cycles, the conversion time at the shortest sample time that suits the sensor, and the rate of each channel.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **The constant.** $C_{ADC} \ln(2^{14}) = 8\ \text{pF} \times 9.70 = 77.6$ pF. ✅
+
+2. **7.5 cycles.** $T_s = 7.5 / 12\ \text{MHz} = 0.625$ µs: $0.625\ \mu\text{s} / 77.6\ \text{pF} - 1\ \text{k}\Omega = 7.05$ kΩ. Less than 10 kΩ: the reading would be low. ✅
+
+3. **13.5 cycles.** $T_s = 1.125$ µs: $14.5 - 1 = 13.5$ kΩ. Enough. ✅
+
+4. **Conversion and rate.** $(13.5 + 12.5) / 12\ \text{MHz} = 2.17$ µs. A scan of two channels takes 4.33 µs: 230.8 kHz for each channel, far more than a bearing needs. ✅
+
+5. **The code.** `SMPR2` holds 3 bits a channel; 13.5 cycles is 010.
+
+   ```c
+   ADC1->SMPR2 &= ~((0x7 << 0) | (0x7 << 3));
+   ADC1->SMPR2 |=  (0x2 << 0) | (0x2 << 3);   /* CH0, CH1: 13.5 cycles */
+   ```
+   ✅
+
+6. **Answer and check.** <span data-check="7.05" data-unit="kΩ" data-label="Largest source resistance, 7.5 cycles" /> <span data-check="13.5" data-unit="kΩ" data-label="Largest source resistance, 13.5 cycles" /> <span data-check="2.17" data-unit="µs" data-label="Conversion time" /> <span data-check="230.8" data-unit="kHz" data-label="Rate of each channel" /> A longer sample time costs only speed, so when in doubt go longer; the lesson's 239.5 cycles accepts 256 kΩ. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 2: Motor current samples in a double buffer
+
+A current transformer on a 50 Hz pump motor feeds PA1 through a burden resistor and an offset of 1.65 V. TIM3 starts each conversion, so the samples are evenly spaced, and DMA fills a circular buffer. The half-transfer interrupt hands the first half to the RMS calculation while the DMA controller fills the second half, and the transfer-complete interrupt does the reverse. Each half holds 10 mains cycles.
+
+```text title="Exercise 2: one buffer, two halves"
+ +--- half A ---+--- half B ---+
+ | DMA writes   | CPU reads    |
+ +--------------+--------------+
+                ^ HT        TC ^
+```
+
+**Given:**
+- 64 samples a mains cycle; mains 50 Hz; timer clock 72 MHz, `PSC` = 0
+- One sample is a 16-bit half-word
+- One half of the buffer: 10 mains cycles
+
+**Find:** the sample rate, `ARR` of TIM3, the buffer size in bytes, and the time between two interrupts.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Sample rate.** $64 \times 50 = 3{,}200$ samples a second. ✅
+
+2. **`ARR`.** $72{,}000{,}000 / 3{,}200 = 22{,}500$ counts: `ARR` = 22,499. ✅
+
+3. **Buffer.** One half: $10 \times 64 = 640$ samples. The whole buffer is 1,280 half-words, 2,560 bytes: 12.5 percent of the RAM. ✅
+
+4. **Interrupt interval.** One half fills in $640 / 3{,}200 = 200$ ms, so the calculation has 200 ms to finish before the DMA controller writes into its half again. ✅
+
+5. **The code.** TIM3's update event starts each conversion (`EXTSEL` = 100 in `CR2`, TIM3 TRGO):
+
+   ```c
+   #define HALF 640
+   volatile uint16_t cur_buf[2 * HALF];
+
+   TIM3->PSC = 0;  TIM3->ARR = 22500 - 1;
+   TIM3->CR2 = TIM_CR2_MMS_1;                    /* TRGO on update */
+   ADC1->CR2 |= ADC_CR2_EXTTRIG | (0x4 << 17) | ADC_CR2_DMA;   /* no CONT */
+   DMA1_Channel1->CNDTR = 2 * HALF;
+   DMA1_Channel1->CCR |= DMA_CCR_CIRC | DMA_CCR_HTIE | DMA_CCR_TCIE;
+
+   void DMA1_Channel1_IRQHandler(void) {
+       if (DMA1->ISR & DMA_ISR_HTIF1) { DMA1->IFCR = DMA_IFCR_CHTIF1; ready = &cur_buf[0]; }
+       if (DMA1->ISR & DMA_ISR_TCIF1) { DMA1->IFCR = DMA_IFCR_CTCIF1; ready = &cur_buf[HALF]; }
+   }
+   ```
+   ✅
+
+6. **Answer and check.** <span data-check="3200" data-unit="Hz" data-label="Sample rate" /> <span data-check="22499" data-tol="0" data-label="ARR of TIM3" /> <span data-check="2560" data-unit="bytes" data-tol="0" data-label="Buffer size" /> <span data-check="200" data-unit="ms" data-label="Time between interrupts" /> A half that holds whole mains cycles makes the RMS of each half exact; 64 samples a cycle also see up to the 31st harmonic. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 3: Alarm limits for a 4 to 20 mA pressure transmitter
+
+A pressure transmitter on a compressed air line gives 4 mA at 0 bar and 20 mA at 10 bar. Its current flows through a 150 Ω resistor to GND, and PA0 reads the voltage. The analog watchdog must alarm above 8.5 bar and also when the loop current falls below 3.6 mA, which means a broken wire or a failed transmitter.
+
+```text title="Exercise 3: the current loop"
+ +24V --> transmitter --+--> PA0
+                        |
+                      [150R]
+                        |
+                       GND
+```
+
+**Given:**
+- 4 mA = 0 bar, 20 mA = 10 bar; resistor 150 Ω; supply 3.3 V; 12-bit codes
+- High alarm 8.5 bar; wire-break alarm below 3.6 mA
+
+**Find:** `HTR`, `LTR`, and the pressure of one code.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Current at 8.5 bar.** $4 + 16 \times 0.85 = 17.6$ mA, so $17.6\ \text{mA} \times 150\ \Omega = 2.64$ V. ✅
+
+2. **`HTR`.** $2.64 / 3.3 \times 4096 = 3{,}276.8$, so 3,277 (0xCCD). ✅
+
+3. **`LTR`.** $3.6\ \text{mA} \times 150 = 0.54$ V: $0.54 / 3.3 \times 4096 = 670$ (0x29E). ✅
+
+4. **Pressure of one code.** 4 mA is 0.6 V, code 744.7; 20 mA is 3.0 V, code 3,723.6. 10 bar over 2,978.9 codes: 0.0034 bar a code. ✅
+
+5. **The code.**
+
+   ```c
+   ADC1->HTR = 3277;   /* 8.5 bar */
+   ADC1->LTR = 670;    /* 3.6 mA: wire break */
+   ```
+   In the handler, a reading under `LTR` is a fault of the measurement, not a low pressure: report it as such. ✅
+
+6. **Answer and check.** <span data-check="3277" data-tol="1" data-label="HTR (hex is fine)" /> <span data-check="670" data-tol="1" data-label="LTR (hex is fine)" /> <span data-check="0.0034" data-unit="bar" data-label="Pressure of one code" /> At 20 mA the pin sits at 3.0 V, under the 3.3 V supply with room to spare; a 200 Ω resistor would put 4.0 V on the pin at 20 mA, too much for it. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 4: The supply sags on a battery node
+
+A tank level node runs from a battery without a regulator, so the ADC reference is the battery voltage. On a cold morning Vrefint reads 1,620 and the level sensor on PA0 reads 2,500. The firmware still assumes 3.3 V.
+
+**Given:**
+- Vrefint 1.20 V; its code 1,620; sensor code 2,500
+- Firmware conversion: V = code × 3.3 / 4096
+
+**Find:** the real supply voltage, the real sensor voltage, and the error of the firmware's value.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Supply.** $1.20 \times 4096 / 1{,}620 = 3.034$ V. ✅
+
+2. **Sensor voltage.** $2{,}500 \times 3.034 / 4096 = 1.852$ V. ✅
+
+3. **Firmware's value.** $2{,}500 \times 3.3 / 4096 = 2.014$ V: $(2.014 - 1.852) / 1.852 = 8.8$ percent high. ✅
+
+4. **The code.** Both readings come from the same scan, so the supply cancels:
+
+   ```c
+   uint32_t mv = (uint32_t)adc_values[0] * 1200 / adc_values[2];   /* 1852 */
+   ```
+   ✅
+
+5. **Answer and check.** <span data-check="3.034" data-unit="V" data-label="Supply voltage" /> <span data-check="1.852" data-unit="V" data-label="Sensor voltage" /> <span data-check="8.8" data-unit="%" data-label="Error of the firmware's value" /> A sensor that is ratiometric (its output is a share of the same supply, like the potentiometer) needs no correction: its code stays the same when the supply sags. ✅
+
+</Steps>
+
+</details>
+
 ## What You Have Learned
 
 <InArticleAd />
