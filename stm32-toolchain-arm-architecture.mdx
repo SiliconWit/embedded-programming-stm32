@@ -466,6 +466,171 @@ CMSIS (Cortex Microcontroller Software Interface Standard) is a set of files tha
 - The STM32CubeF1 package: clone `https://github.com/STMicroelectronics/STM32CubeF1`. The headers are in `Drivers/CMSIS/Device/ST/STM32F1xx/Include/`.
 - CubeMX: when you generate code, it copies the headers into your project.
 
+## Exercises
+
+<InArticleAd />
+
+
+The exercises use the numbers of this lesson: a 72 MHz system clock, APB1 at 36 MHz with its timers at 72 MHz, `PSC` and `ARR` written as the wanted count minus 1, and the memory map with 64 KB of flash at 0x0800_0000 and 20 KB of RAM at 0x2000_0000. An answer box takes hex (0x...) or decimal.
+
+### Exercise 1: A 12 MHz crystal on a motor drive board
+
+A motor drive controller uses an STM32F103 with a 12 MHz crystal, because the same crystal also clocks its CAN transceiver board. The firmware must still run at 72 MHz, keep APB1 at 36 MHz and give the USB port its 48 MHz.
+
+```text title="Exercise 1: the clock path"
+ HSE 12 MHz --> PLL xM --> SYSCLK 72 MHz
+                               |
+          +--------------------+------+
+          |              |            |
+     APB1 /2        USB /1.5      APB2 /1
+```
+
+**Given:**
+- HSE 12 MHz; SYSCLK 72 MHz; PLL multiplier 2 to 16
+- `CFGR` fields: `PLLMUL` in bits 21:18 holds (multiplier minus 2); `PLLSRC` bit 16 = 1 for HSE; `PPRE1` bits 10:8 = 100 for divide by 2; `SW` bits 1:0 = 10 and `SWS` bits 3:2 = 10 once the PLL runs the chip; `USBPRE` bit 22 = 0 divides the PLL output by 1.5
+- The lesson's board (8 MHz times 9) reads `CFGR = 0x001D040A`
+
+**Find:** the PLL multiplier, the USB clock, the timer clock of TIM2, and the value of `CFGR` once the PLL runs the chip.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **PLL multiplier.** $72 / 12 = 6$, so `PLLMUL` holds $6 - 2 = 4$ (binary 0100). ✅
+
+2. **USB clock.** $72 / 1.5 = 48$ MHz with `USBPRE` = 0, exactly what USB needs. ✅
+
+3. **Timer clock.** APB1 is $72 / 2 = 36$ MHz. Its prescaler is not 1, so the timers get twice that: 72 MHz. Every `PSC` and `ARR` value of the lesson stays the same. ✅
+
+4. **The `CFGR` value.** Add the fields:
+
+   $$4 \cdot 2^{18} + 2^{16} + 4 \cdot 2^{8} + 2 + 8 = \text{0x0011\_040A}$$
+
+   Only `PLLMUL` differs from the lesson's 0x001D040A (7 there, 4 here). ✅
+
+5. **The code change.** One line of `clock_init()`:
+
+   ```c
+   RCC->CFGR |= RCC_CFGR_PLLMULL6;     /* 12 MHz x 6 = 72 MHz */
+   ```
+   ✅
+
+6. **Answer and check.** <span data-check="6" data-tol="0" data-label="PLL multiplier" /> <span data-check="48" data-unit="MHz" data-label="USB clock" /> <span data-check="72" data-unit="MHz" data-label="TIM2 clock" /> <span data-check="1115146" data-tol="0.5" data-label="CFGR value (hex is fine)" /> A crystal of 8, 12 or 16 MHz all reach 72 MHz (times 9, 6 or 4.5, and 4.5 is not offered, so 16 MHz needs the HSE divider by 2 first). Check the multiplier before you buy the crystal. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 2: A 25 kHz fan in a control cabinet
+
+A cabinet cooling fan with four wires takes a PWM speed signal at 25 kHz, above hearing. TIM2 channel 1 makes it from the 72 MHz timer clock with no prescaler, so the duty has the finest steps the timer can give.
+
+```text title="Exercise 2: one PWM period"
+ CNT  ARR /|      /|
+         / |     / |
+  CCR1 -/--|----/--|--
+       /   |   /   |
+ PA0  _|~~|____|~~|____
+```
+
+**Given:**
+- Timer clock 72 MHz; `PSC = 0`
+- PWM frequency 25 kHz; PWM mode 1 (pin high while the counter is below `CCR1`)
+- The fan starts at 40 percent duty
+
+**Find:** `ARR`, `CCR1` for 40 percent, the number of duty steps and the resolution in bits.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Counts in one period.** $72{,}000{,}000 / 25{,}000 = 2{,}880$ counts, so `ARR` = 2,879. ✅
+
+2. **Compare value.** $0.40 \times 2{,}880 = 1{,}152$, so `CCR1 = 1152`: high for $1{,}152 / 72 = 16$ µs of each 40 µs period. ✅
+
+3. **Resolution.** 2,880 duty steps of $100 / 2{,}880 = 0.035$ percent; $\log_2 2{,}880 = 11.5$ bits. ✅
+
+4. **The code.**
+
+   ```c
+   TIM2->PSC  = 0;
+   TIM2->ARR  = 2880 - 1;          /* 25 kHz */
+   TIM2->CCR1 = 2880 * 40 / 100;   /* 40 % = 1152 */
+   ```
+   ✅
+
+5. **Answer and check.** <span data-check="2879" data-tol="0" data-label="ARR" /> <span data-check="1152" data-tol="0" data-label="CCR1 for 40 percent" /> <span data-check="2880" data-tol="0" data-label="Duty steps" /> <span data-check="11.5" data-unit="bits" data-tol="0.05" data-label="Resolution" /> The lesson's LED runs at 1 kHz with 1,000 steps; the fan at 25 times the frequency still has 2,880, because the prescaler went from 72 to 1. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 3: Will the logger firmware fit?
+
+A data logger for a cold room grows with each release. The linker map of the new build gives the sizes below. The stack needs 2 KB at the top of RAM.
+
+**Given:**
+- `.text` (code and vector table) 38,400 bytes; `.rodata` (constant tables, text) 6,200 bytes
+- `.data` 1,024 bytes; `.bss` 9,800 bytes
+- Flash 64 KB (65,536 bytes); RAM 20 KB (20,480 bytes) from 0x2000_0000; stack 2,048 bytes
+
+**Find:** the flash used and its share of the chip, the RAM free between `.bss` and the stack, and the address where `.bss` ends.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Flash.** `.data` is in flash too, because its starting values are copied from there at reset: $38{,}400 + 6{,}200 + 1{,}024 = 45{,}624$ bytes, $45{,}624 / 65{,}536 = 69.6$ percent. ✅
+
+2. **RAM.** $1{,}024 + 9{,}800 = 10{,}824$ bytes of variables, plus 2,048 of stack: 12,872. Free: $20{,}480 - 12{,}872 = 7{,}608$ bytes. ✅
+
+3. **End of `.bss`.** `.data` then `.bss` start at 0x2000_0000: $\text{0x2000\_0000} + 10{,}824 = \text{0x2000\_2A48}$. The stack may come down to $\text{0x2000\_5000} - 2{,}048 = \text{0x2000\_4800}$. ✅
+
+4. **Answer and check.** <span data-check="45624" data-unit="bytes" data-tol="0" data-label="Flash used" /> <span data-check="69.6" data-unit="%" data-label="Share of flash" /> <span data-check="7608" data-unit="bytes" data-tol="0" data-label="RAM free" /> <span data-check="536881736" data-tol="0.5" data-label="End of .bss (hex is fine)" /> `size` on the `.elf` file prints the same three numbers (text, data, bss); its `text` includes `.rodata`. A gap of 7.6 KB is comfortable, but a stack overflow does not announce itself, so leave the 2 KB in the budget. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 4: Registers from a fault report
+
+A pump controller sends a short fault report: the register address that was being written and the value. Read and write two registers by address, as the debugger does, before the device header gives them names. The alarm lamp driver is on PC13 and is on when the pin is low.
+
+**Given:**
+- TIM3 base 0x4000_0400; `CCR2` at offset 0x38
+- GPIOC base 0x4001_1000; `ODR` at offset 0x0C; `BSRR` at offset 0x10
+- `BSRR`: writing 1 to bit n sets pin n high; writing 1 to bit n + 16 sets it low
+
+**Find:** the address of `TIM3->CCR2`, the address of `GPIOC->BSRR`, and the value to write to `BSRR` that switches the alarm lamp on.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **`TIM3->CCR2`.** $\text{0x4000\_0400} + \text{0x38} = \text{0x4000\_0438}$. ✅
+
+2. **`GPIOC->BSRR`.** $\text{0x4001\_1000} + \text{0x10} = \text{0x4001\_1010}$. ✅
+
+3. **Lamp on.** The pin must go low: bit $13 + 16 = 29$, so the value is $2^{29} = \text{0x2000\_0000}$. `BSRR` changes only that pin, so no other output of port C moves. ✅
+
+4. **The code.** The same writes without the header, then with it:
+
+   ```c
+   *(volatile uint32_t *)0x40011010 = 0x20000000;  /* PC13 low: lamp on */
+   GPIOC->BSRR = 1u << (13 + 16);                  /* the same write */
+   ```
+   In GDB, `x/xw 0x40000438` prints the servo or valve pulse width held in `CCR2`. ✅
+
+5. **Answer and check.** <span data-check="1073742904" data-tol="0.5" data-label="Address of TIM3 CCR2 (hex is fine)" /> <span data-check="1073811472" data-tol="0.5" data-label="Address of GPIOC BSRR (hex is fine)" /> <span data-check="536870912" data-tol="0.5" data-label="Value for BSRR (hex is fine)" /> Both addresses lie in the peripheral region 0x4000_0000 to 0x5FFF_FFFF of the memory map, as they must. ✅
+
+</Steps>
+
+</details>
+
 ## What You Have Learned
 
 <InArticleAd />
