@@ -548,6 +548,170 @@ Connect PA9 to your serial adapter's RX and PA10 to its TX (cross-connect). Open
 - `dump RCC` shows `CFGR = 0x001D040A` (PLL from HSE, times 9, APB1 divided by 2, PLL selected) and `AHBENR = 0x00000015` (DMA clock on).
 - Paste ten `read A0` lines at once: ten answers, or bytes were lost.
 
+## Exercises
+
+<InArticleAd />
+
+
+The exercises use this lesson's numbers: a UART frame of start bit, data bits, optional parity and stop bit; the DMA write position 256 minus `CNDTR`; and priority group 2 (`NVIC_SetPriorityGrouping(5)`), where the 4 priority bits are the top 4 bits of each 8-bit priority register, 2 for preemption and 2 for sub-priority. An answer box takes hex (0x...) or decimal.
+
+### Exercise 1: Modbus frames on an RS-485 line
+
+The same board polls an energy meter over RS-485 on USART2 with Modbus RTU at 19,200 baud, 8 data bits, even parity and 1 stop bit (8E1). Modbus marks the end of a message with a silence of 3.5 characters. The request is 8 bytes; the answer with 10 registers is 25 bytes.
+
+```text title="Exercise 1: one 8E1 character"
+ idle ~~|_|d0|d1|d2|d3|d4|d5|d6|d7|P|~~ idle
+       start                     parity stop
+```
+
+**Given:**
+- 19,200 baud; frame 8E1; one character 1 start + 8 data + 1 parity + 1 stop
+- Request 8 bytes; answer 25 bytes; silence 3.5 characters after each
+
+**Find:** the time of one character, the end-of-message silence, and the time of one complete poll (request, silence, answer, silence).
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **One character.** 11 bits: $11 / 19{,}200 = 572.9$ µs. ✅
+
+2. **Silence.** $3.5 \times 572.9 = 2.005$ ms. The idle line interrupt of this lesson fires after one character of quiet (0.57 ms), so a Modbus driver must still time the 3.5 characters before it treats the message as complete. ✅
+
+3. **One poll.** $(8 + 3.5 + 25 + 3.5) \times 572.9\ \mu\text{s} = 40 \times 572.9 = 22.9$ ms, so about 43 polls a second at most. ✅
+
+4. **The frame bits.** For the function code 0x03 the data bits go out least significant first: 1, 1, 0, 0, 0, 0, 0, 0. They hold two 1s, so even parity adds 0. ✅
+
+5. **The code.** With parity on, the frame is 9 bits of data in the UART's terms:
+
+   ```c
+   USART2->BRR = 36000000 / 19200;               /* 1875 */
+   USART2->CR1 = USART_CR1_M | USART_CR1_PCE     /* 9 bits: 8 data + parity, even */
+               | USART_CR1_TE | USART_CR1_RE | USART_CR1_UE;
+   ```
+   ✅
+
+6. **Answer and check.** <span data-check="572.9" data-unit="µs" data-label="One character" /> <span data-check="2.005" data-unit="ms" data-label="End-of-message silence" /> <span data-check="22.9" data-unit="ms" data-label="One complete poll" /> A meter that takes 50 ms to answer, as many do, makes the poll about 70 ms: plan the polling list from measured answer times, not from the baud rate alone. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 2: A receive buffer for a barcode scanner
+
+A barcode scanner on a packaging line sends to USART1 at 115,200 baud, often in long bursts. The main loop reads the DMA buffer, but once a minute it spends 40 ms writing to flash and reads nothing. No byte may be lost.
+
+```text title="Exercise 2: the circular buffer"
+ +-----+-----+-----+-----+-----+-----+
+ |read |     |     |     |write|     |
+ +-----+-----+-----+-----+-----+-----+
+   ^ rx_read_pos         ^ size - CNDTR
+```
+
+**Given:**
+- 115,200 baud, 10 bits a byte; the longest gap without reading 40 ms
+- Buffer sizes are powers of 2 (so `% size` is cheap)
+- A test reading: buffer 512 bytes, `CNDTR` = 300, `rx_read_pos` = 400
+
+**Find:** the bytes that arrive in 40 ms, the smallest buffer that holds them, the time a 512-byte buffer covers, and the bytes waiting in the test reading.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Bytes in 40 ms.** $115{,}200 / 10 = 11{,}520$ bytes a second: $11{,}520 \times 0.040 = 460.8$, so 461 bytes. ✅
+
+2. **Buffer size.** 256 is too small; the next power of 2 is 512. ✅
+
+3. **Time covered.** $512 / 11{,}520 = 44.4$ ms: only 4.4 ms of margin. If the flash write can take longer, use 1,024 bytes (88.9 ms), 5 percent of the RAM. ✅
+
+4. **Bytes waiting.** The write position is $512 - 300 = 212$, behind the read position 400, so the writing has wrapped: $512 - 400 + 212 = 324$ bytes wait. ✅
+
+5. **The code.** Only the size changes; `uart_dma_available()` already handles the wrap.
+
+   ```c
+   #define RX_BUF_SIZE 512    /* 44 ms of 115200 baud; was 256 */
+   ```
+   ✅
+
+6. **Answer and check.** <span data-check="461" data-unit="bytes" data-tol="1" data-label="Bytes in 40 ms" /> <span data-check="512" data-unit="bytes" data-tol="0" data-label="Smallest buffer" /> <span data-check="44.4" data-unit="ms" data-label="Time a 512-byte buffer covers" /> <span data-check="324" data-unit="bytes" data-tol="0" data-label="Bytes waiting" /> A buffer is sized by the longest time nobody reads it, not by the length of one message. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 3: Priority values for a motor controller
+
+A conveyor motor controller adds two interrupts to the shell's three: an overcurrent comparator on an EXTI line, and the TIM1 update of the control loop. The overcurrent handler must be able to stop every other handler. Write the priority register values the debugger shows.
+
+**Given:**
+- Group 2: priority value = (preemption × 4 + sub-priority), held in the top 4 bits of the 8-bit register, so the register reads value × 16
+- Overcurrent EXTI: preemption 0, sub 0
+- DMA1 channel 5 (RX): preemption 1, sub 0; USART1 (idle): preemption 1, sub 1
+- TIM1 update (control loop): preemption 1, sub 2; DMA1 channel 4 (TX): preemption 2, sub 0
+
+**Find:** the register values for the RX DMA, the USART1 idle interrupt and the TX DMA.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **RX DMA.** $(1 \times 4 + 0) \times 16 = 64 = \text{0x40}$. ✅
+
+2. **USART1 idle.** $(1 \times 4 + 1) \times 16 = 80 = \text{0x50}$. ✅
+
+3. **TX DMA.** $(2 \times 4 + 0) \times 16 = 128 = \text{0x80}$. The overcurrent line is 0x00, the most urgent. ✅
+
+4. **Who stops whom.** Only a lower preemption number stops a running handler. The overcurrent handler (0) stops all of them. The control loop (1, 2) does not stop the RX handlers (1, 0 and 1, 1): it waits for them, and sub-priority only orders the ones waiting. ✅
+
+5. **The code.**
+
+   ```c
+   NVIC_SetPriorityGrouping(5);                                       /* group 2 */
+   NVIC_SetPriority(EXTI0_IRQn,         NVIC_EncodePriority(5, 0, 0)); /* 0x00 */
+   NVIC_SetPriority(TIM1_UP_IRQn,       NVIC_EncodePriority(5, 1, 2)); /* 0x60 */
+   NVIC_SetPriority(DMA1_Channel5_IRQn, NVIC_EncodePriority(5, 1, 0)); /* 0x40 */
+   ```
+   In GDB, `x/1xb 0xE000E40F` reads the byte of IRQ 15 (DMA1 channel 5). ✅
+
+6. **Answer and check.** <span data-check="64" data-tol="0.5" data-label="RX DMA register (hex is fine)" /> <span data-check="80" data-tol="0.5" data-label="USART1 register (hex is fine)" /> <span data-check="128" data-tol="0.5" data-label="TX DMA register (hex is fine)" /> The STM32F103 has no low 4 bits: writing the value 5 straight into the register stores 0x00, and that interrupt runs at the most urgent level. `NVIC_SetPriority()` shifts for you. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 4: Can the overcurrent handler react in time?
+
+The gate driver must be switched off within 5 µs of an overcurrent edge. The handler does this in its first instruction. Compare two settings: the overcurrent EXTI alone at preemption 0, and by mistake at preemption 1, sub-priority 2, beside the RX handlers.
+
+**Given:**
+- Core clock 72 MHz; interrupt entry 12 cycles
+- The longest code with interrupts switched off in `main()`: 150 cycles
+- RX DMA handler 288 cycles; USART1 idle handler 180 cycles (both preemption 1)
+- Worst case for the wrong setting: the RX DMA handler has just started and the USART1 idle interrupt is also waiting
+
+**Find:** the worst delay with preemption 0, and with the wrong setting.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Preemption 0.** Nothing can hold it back but code that has switched interrupts off: $150 + 12 = 162$ cycles $= 2.25$ µs. Inside 5 µs. ✅
+
+2. **The wrong setting.** It cannot stop the RX DMA handler (same preemption level), and the USART1 idle interrupt goes first (sub-priority 1 before 2): $288 + 180 + 12 = 480$ cycles $= 6.67$ µs. Too late. ✅
+
+3. **A safer design.** TIM1 has a break input (`BKIN`, PB12) that switches its PWM outputs off in hardware within a few clock cycles, with no handler at all. Wire the comparator there, and keep the interrupt only to record the event. ✅
+
+4. **Answer and check.** <span data-check="2.25" data-unit="µs" data-label="Worst delay, preemption 0" /> <span data-check="6.67" data-unit="µs" data-label="Worst delay, wrong setting" /> A latency budget adds up everything that can run first. One wrong priority number turned a safe margin into a failed one. ✅
+
+</Steps>
+
+</details>
+
 ## What You Have Learned
 
 <InArticleAd />
