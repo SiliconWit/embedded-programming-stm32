@@ -539,6 +539,180 @@ while (!(i2c_read_reg(BME280_ADDR, 0xF3) & 0x08)) {
 
 Do not feed the watchdog inside such a wait: a loop that feeds it can hang for ever with no reset. Feed it once per pass of the main loop; a 100 ms limit fits easily inside 4 seconds.
 
+## Exercises
+
+<InArticleAd />
+
+
+The exercises use this lesson's tools: the eight saved registers above the stack pointer (the saved PC at SP + 24), the CFSR bits, RAM from 0x2000_0000 to 0x2000_5000, and a watchdog that resets the chip unless the program feeds it in time. An answer box takes hex (0x...) or decimal.
+
+### Exercise 1: Decode a bus fault in a temperature logger
+
+A cold room logger crashes once a day. The HardFault handler stores what it found, and the next start sends it in the report below. The code converts a thermistor reading through a table: `temp_table[256]` of `uint16_t` at 0x2000_0800, indexed by the 12-bit reading divided by 16. The reading is the sum of four samples.
+
+**Given:**
+- `cfsr` = 0x0000_8200; `hfsr` = 0x4000_0000; `bfar` = 0x2000_5010
+- SP in the handler 0x2000_4FA0
+- Table start 0x2000_0800; 2 bytes an entry; end of RAM 0x2000_5000
+- CFSR bit 9: PRECISERR (the address in BFAR is exact); bit 15: BFARVALID
+
+**Find:** the bytes past the end of RAM, the index the code used, the index it should have used, and the address of the saved PC.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Which fault.** 0x8200 sets bits 9 and 15: a precise bus fault with a valid address. HFSR 0x4000_0000 (FORCED) says it was raised to a HardFault because the bus fault handler is not enabled. ✅
+
+2. **Past the end.** $\text{0x2000\_5010} - \text{0x2000\_5000} = 16$ bytes: a read where no RAM exists. ✅
+
+3. **Index used.** $(\text{0x2000\_5010} - \text{0x2000\_0800}) / 2 = 18{,}448 / 2 = 9{,}224$. ✅
+
+4. **The bug.** $9{,}224 / 4 = 2{,}306$: the code used the sum of four samples as the index, not the average divided by 16. The right index is $2{,}306 / 16 = 144$ (whole part). Cold readings give small sums that stay inside RAM and read wrong table values without a crash: worse than the crash. ✅
+
+5. **The saved PC.** $\text{0x2000\_4FA0} + 24 = \text{0x2000\_4FB8}$; `x/xw 0x20004fb8` then `info line *<that value>` names the table read. ✅
+
+6. **The code.**
+
+   ```c
+   uint16_t avg = sum / 4;               /* 2306 */
+   uint16_t idx = avg >> 4;              /* 144, at most 255 */
+   int16_t  t   = temp_table[idx];
+   ```
+   ✅
+
+7. **Answer and check.** <span data-check="16" data-unit="bytes" data-tol="0" data-label="Bytes past the end of RAM" /> <span data-check="9224" data-tol="0" data-label="Index used" /> <span data-check="144" data-tol="0" data-label="Correct index" /> <span data-check="536891320" data-tol="0.5" data-label="Address of the saved PC (hex is fine)" /> A table index computed from a measurement should always be checked (`if (idx > 255) idx = 255;`): a sensor fault can give any number. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 2: Why the output stops after 10 seconds
+
+The recursive `log_message()` of Bug 2 runs inside a sensor hub. While the serial link is unplugged, `log_flush()` fails. The log buffer fills, and from then on the next message calls `log_message()` again and again without end. The linker map and a test give the numbers below.
+
+**Given:**
+- Log buffer 2,048 bytes; one message of 20 bytes every 100 ms
+- `.bss` ends at 0x2000_3400; the stack starts at 0x2000_5000 and grows down
+- `main()` and the interrupts use at most 400 bytes of stack
+- One `log_message()` call uses 72 bytes of stack and 150 clock cycles at 72 MHz
+
+**Find:** the time until the buffer is full, the stack space, the number of nested calls before the stack reaches `.bss`, and how long those calls take.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Buffer full.** $2{,}048 / (20 \times 10) = 10.24$ s after the link is unplugged: the "about 10 seconds" of the symptom. ✅
+
+2. **Stack space.** $\text{0x2000\_5000} - \text{0x2000\_3400} = \text{0x1C00} = 7{,}168$ bytes. ✅
+
+3. **Nested calls.** $(7{,}168 - 400) / 72 = 94.0$: 94 calls. ✅
+
+4. **Time of the calls.** $94 \times 150 / 72{,}000{,}000 = 0.196$ ms. The slow part is the buffer filling; the stack is gone in a fifth of a millisecond, and the stack then writes over variables in `.bss`. ✅
+
+5. **A guard that catches it.** Write a known pattern at the bottom of the stack area and set a watchpoint on it:
+
+   ```gdb
+   set {unsigned int}0x20003400 = 0xDEADBEEF
+   watch *(unsigned int *)0x20003400
+   continue
+   ```
+   The watchpoint stops the program at the call that reached `.bss`, and `backtrace` shows 94 `log_message` frames. ✅
+
+6. **Answer and check.** <span data-check="10.24" data-unit="s" data-label="Time until the buffer is full" /> <span data-check="7168" data-unit="bytes" data-tol="0" data-label="Stack space" /> <span data-check="94" data-tol="0" data-label="Nested calls" /> <span data-check="0.196" data-unit="ms" data-label="Time of the nested calls" /> A fault that comes after a fixed time usually waits for something to fill. Find what fills at that rate: here 2,048 bytes at 200 bytes a second. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 3: Set the independent watchdog
+
+Bug 5's watchdog resets the chip after about 4 seconds. The independent watchdog (IWDG) counts down from a reload value on the LSI clock, which is 40 kHz nominal but 30 to 60 kHz from chip to chip. A conveyor controller wants a 500 ms watchdog instead: a stuck program must stop the belt in well under a second.
+
+```text title="Exercise 3: the watchdog count"
+ RLR |\    |\    |\
+     | \   | \   | \      no feed
+     |  \__|  \__|  \_______ 0 -> reset
+        feed  feed
+```
+
+**Given:**
+- Timeout = (`RLR` + 1) × prescaler / f_LSI; `RLR` at most 4,095
+- Prescalers 4, 8, 16, 32, 64, 128, 256 (`PR` = 0 to 6)
+- f_LSI 40 kHz nominal, 30 to 60 kHz
+
+**Find:** `RLR` for 4 s with prescaler 64, the shortest real timeout of that setting, and `RLR` for 500 ms with the smallest prescaler that fits.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **4 s.** $4 \times 40{,}000 / 64 = 2{,}500$, so `RLR` = 2,499 (0x9C3). ✅
+
+2. **Shortest real timeout.** With a fast LSI at 60 kHz: $2{,}500 \times 64 / 60{,}000 = 2.67$ s. With 30 kHz: 5.33 s. A main loop must feed the watchdog well inside the shortest. ✅
+
+3. **500 ms.** Prescaler 4 needs $0.5 \times 40{,}000 / 4 = 5{,}000$ counts, more than 4,096. Prescaler 8 needs 2,500: `RLR` = 2,499 with `PR` = 1. Real range 333 to 667 ms. ✅
+
+4. **The code.** The key values unlock and start the watchdog; once started it cannot be stopped.
+
+   ```c
+   IWDG->KR  = 0x5555;      /* unlock PR and RLR */
+   IWDG->PR  = 1;           /* divide by 8 */
+   IWDG->RLR = 2499;        /* 500 ms at 40 kHz */
+   IWDG->KR  = 0xAAAA;      /* load: the first feed */
+   IWDG->KR  = 0xCCCC;      /* start */
+   /* in the main loop, once a pass: */
+   IWDG->KR  = 0xAAAA;
+   ```
+   ✅
+
+5. **Answer and check.** <span data-check="2499" data-tol="0.5" data-label="RLR for 4 s (hex is fine)" /> <span data-check="2.67" data-unit="s" data-label="Shortest real timeout" /> <span data-check="2499" data-tol="0.5" data-label="RLR for 500 ms" /> The main loop now must finish every pass in under 333 ms, including the 100 ms sensor time limit of Bug 5's fix. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 4: Trace output from a fast control loop
+
+A motor control loop runs at 1 kHz, and the developer wants one 40-character trace line from each pass. Compare the ITM output of this lesson (SWO at 2 MHz) with the 115,200 baud UART.
+
+**Given:**
+- SWO 2 MHz, 10 bits a byte on the wire
+- One `itm_putc()` (an 8-bit write) is 2 bytes on the wire: a header and the character
+- UART 115,200 baud, 10 bits a character
+- 40 characters a line; 1,000 lines a second wanted
+
+**Find:** the characters a second the SWO pin can carry, the time of one line on SWO and on the UART, and the share of the SWO capacity the trace uses.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **SWO capacity.** $2{,}000{,}000 / 10 = 200{,}000$ bytes a second, so 100,000 characters a second with 8-bit writes. ✅
+
+2. **One line.** SWO: $40 \times 2 / 200{,}000 = 0.4$ ms. UART: $40 \times 10 / 115{,}200 = 3.47$ ms, longer than the 1 ms loop. ✅
+
+3. **Share of SWO.** $40 \times 1{,}000 / 100{,}000 = 40$ percent: it fits. The UART could carry at most 288 lines a second. ✅
+
+4. **A faster write.** A 32-bit write sends 4 characters in 5 bytes, 160,000 characters a second:
+
+   ```c
+   while (ITM->PORT[0].u32 == 0);       /* wait until the port is free */
+   ITM->PORT[0].u32 = *(uint32_t *)p;   /* 4 characters at once */
+   ```
+   ✅
+
+5. **Answer and check.** <span data-check="100000" data-unit="1/s" data-label="Characters a second on SWO" /> <span data-check="0.4" data-unit="ms" data-label="One line on SWO" /> <span data-check="3.47" data-unit="ms" data-label="One line on the UART" /> <span data-check="40" data-unit="%" data-label="Share of SWO capacity" /> When the ITM port is full, `itm_putc()` waits, and the loop slows down; keep trace lines short in fast code, or trace every tenth pass. ✅
+
+</Steps>
+
+</details>
+
 ## What You Have Learned
 
 <InArticleAd />
