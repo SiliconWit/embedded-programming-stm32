@@ -44,7 +44,7 @@ A real-time dashboard of temperature, humidity and pressure from a BME280 sensor
 | I2C peripheral | I2C1 (SCL: PB6, SDA: PB7) |
 | I2C address | 0x76 (BME280 with SDO tied to GND) |
 | SPI clock | 9 MHz (APB2 / 8; the SSD1306 allows 10 MHz at most) |
-| I2C speed | Fast mode (400 kHz maximum, 360 kHz with a 36 MHz APB1 clock) |
+| I2C speed | Fast mode, 360 kHz here (400 kHz maximum) |
 | Update rate | 2 Hz (read sensor, update display) |
 
 ### Bill of Materials
@@ -710,6 +710,158 @@ int main(void) {
 - Pressure: about 12 Pa lower for each metre above sea level, so about 89,900 Pa at 1,000 m, not the 101,325 of a weather report.
 - Humidity: breathe on the sensor; the value rises within seconds and falls back.
 - Pull the SDA wire: `Sensor: no answer` within a second, and readings again when it is back.
+
+## Exercises
+
+<InArticleAd />
+
+
+The exercises use this lesson's buses: I2C1 on the 36 MHz APB1 clock, a byte with its acknowledge as 9 clock cycles, and SPI1 on the 72 MHz APB2 clock divided by 2, 4, 8 and so on (`BR` = 0 to 7). An answer box takes hex (0x...) or decimal.
+
+### Exercise 1: I2C timing registers at 100 and 400 kHz
+
+A sensor board on a long cable runs I2C1 in standard mode at 100 kHz; a short board runs fast mode at 400 kHz. The reference manual gives the formulas below for a 36 MHz APB1 clock (one clock is 27.8 ns).
+
+**Given:**
+- Standard mode: SCL high and low each `CCR` clocks, so $f = 36\ \text{MHz} / (2 \cdot CCR)$; rise time at most 1,000 ns
+- Fast mode, `DUTY` = 0: low 2 × `CCR`, high 1 × `CCR`, so $f = 36\ \text{MHz} / (3 \cdot CCR)$; the low time must be at least 1.3 µs and the high time at least 0.6 µs
+- `TRISE` = (largest rise time / 27.8 ns, whole part) + 1
+
+**Find:** `CCR` and `TRISE` for 100 kHz, `CCR` for exactly 400 kHz with `DUTY` = 0, and its SCL low time.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Standard mode `CCR`.** $36{,}000{,}000 / (2 \times 100{,}000) = 180 = \text{0xB4}$. ✅
+
+2. **Standard mode `TRISE`.** $1{,}000 / 27.8 = 36$, plus 1: 37 (0x25). ✅
+
+3. **Fast mode `CCR`.** $36{,}000{,}000 / (3 \times 400{,}000) = 30$, a whole number, so exactly 400 kHz. ✅
+
+4. **Low and high times.** Low $2 \times 30 / 36\ \text{MHz} = 1.67$ µs, at least 1.3 µs; high 0.83 µs, at least 0.6 µs. Both are legal. The lesson's 16:9 setting with `CCR` = 4 gives 360 kHz; `CCR` = 3 would give 480 kHz, too fast. ✅
+
+5. **The code.**
+
+   ```c
+   I2C1->CR2   = 36;
+   I2C1->CCR   = I2C_CCR_FS | 30;   /* DUTY = 0: 400 kHz */
+   I2C1->TRISE = 11;                /* 300 ns in fast mode */
+   ```
+   ✅
+
+6. **Answer and check.** <span data-check="180" data-tol="0.5" data-label="CCR at 100 kHz (hex is fine)" /> <span data-check="37" data-tol="0.5" data-label="TRISE at 100 kHz (hex is fine)" /> <span data-check="30" data-tol="0.5" data-label="CCR at 400 kHz" /> <span data-check="1.67" data-unit="µs" data-label="SCL low time" /> The real SCL runs a little slower than the formula, because the peripheral waits for each rising edge; a scope shows it. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 2: How busy is the sensor bus?
+
+An industrial node reads six I2C sensors every 10 ms: each read is a burst of 8 data bytes, like the BME280 read at register 0xF7. On the long-cable board the bus runs at 100 kHz.
+
+```text title="Exercise 2: one burst read"
+ +-+----+-+----+-+--+----+-+-------+--+-+
+ |S|0xEC|A|0xF7|A|Sr|0xED|A|8 bytes|NA|P|
+ +-+----+-+----+-+--+----+-+-------+--+-+
+```
+
+**Given:**
+- One read: address byte (write), register byte, address byte (read), 8 data bytes; each byte 9 clock cycles
+- Six reads every 10 ms; bus 100 kHz or 400 kHz (ignore the start and stop bits)
+
+**Find:** the time of one read at 400 kHz and at 100 kHz, and the share of the time the bus is busy at 100 kHz.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Bits.** $(3 + 8) \times 9 = 99$ clock cycles. ✅
+
+2. **Times.** At 400 kHz: $99 / 400{,}000 = 247.5$ µs. At 100 kHz: 990 µs. ✅
+
+3. **Bus share at 100 kHz.** $6 \times 0.99 = 5.94$ ms of every 10 ms: 59.4 percent. At 400 kHz it would be 14.9 percent. ✅
+
+4. **The design decision.** At 59 percent a seventh sensor or one retry after a fault fills the bus. Read the slow sensors (temperature, humidity) every 100 ms instead, or split them onto I2C2. ✅
+
+5. **Answer and check.** <span data-check="247.5" data-unit="µs" data-label="One read at 400 kHz" /> <span data-check="990" data-unit="µs" data-label="One read at 100 kHz" /> <span data-check="59.4" data-unit="%" data-label="Bus busy at 100 kHz" /> The bus sets the time, not the driver: HAL or registers both give 990 µs. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 3: A thermocouple on SPI for a furnace controller
+
+A furnace controller reads its thermocouple through a MAX31855 converter: 32 bits on SPI, mode 0 (CPOL = 0, CPHA = 0), clock at most 5 MHz. It can sit on SPI1 (72 MHz) or SPI2 (36 MHz). Use the fastest legal clock.
+
+**Given:**
+- SPI clock = bus clock / $2^{(BR + 1)}$
+- SPI1 72 MHz; SPI2 36 MHz; limit 5 MHz
+- `CR1` bits: CPHA 0, CPOL 1, MSTR 2, BR 5:3, SPE 6, SSI 8, SSM 9
+
+**Find:** `BR` on SPI1 and on SPI2, the time to read 32 bits, and the value of `SPI1->CR1` with the peripheral enabled.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **SPI1.** 72 / 16 = 4.5 MHz is the fastest under 5 MHz (72 / 8 = 9 MHz is too fast): $2^{BR+1} = 16$, so `BR` = 3. ✅
+
+2. **SPI2.** 36 / 8 = 4.5 MHz: `BR` = 2. The same clock, one step less of divider. ✅
+
+3. **Read time.** $32 / 4.5\ \text{MHz} = 7.11$ µs. ✅
+
+4. **`CR1`.** SSM + SSI + BR 3 + MSTR + SPE: $512 + 256 + 3 \times 8 + 4 + 64 = 860 = \text{0x35C}$. (The lesson's OLED with `BR` = 2 is 0x354.) ✅
+
+5. **The code.**
+
+   ```c
+   SPI1->CR1 = SPI_CR1_SSM | SPI_CR1_SSI | (3 << 3) | SPI_CR1_MSTR;  /* 4.5 MHz, mode 0 */
+   SPI1->CR1 |= SPI_CR1_SPE;                                         /* 0x35C */
+   ```
+   ✅
+
+6. **Answer and check.** <span data-check="3" data-tol="0" data-label="BR on SPI1" /> <span data-check="2" data-tol="0" data-label="BR on SPI2" /> <span data-check="7.11" data-unit="µs" data-label="Time to read 32 bits" /> <span data-check="860" data-tol="0.5" data-label="SPI1 CR1 (hex is fine)" /> Change the clock of the OLED and the converter in turn if both share SPI1: the OLED may run at 9 MHz, the MAX31855 may not. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 4: A screen for a machine HMI
+
+A machine panel redraws its 128x64 status screen 20 times a second so the bars move smoothly. The CPU waits during each transfer (no DMA). Compare the SPI display of this lesson with the I2C version of the same display.
+
+**Given:**
+- Full screen 1,024 bytes
+- SPI at 9 MHz: 8 clock cycles a byte
+- I2C at 400 kHz: address byte, control byte, then 1,024 data bytes, 9 clock cycles a byte
+- 20 screens a second
+
+**Find:** the time of one screen on SPI and on I2C, and the share of the CPU time each takes at 20 screens a second.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **SPI.** $1{,}024 \times 8 / 9{,}000{,}000 = 0.910$ ms. ✅
+
+2. **I2C.** $(1 + 1 + 1{,}024) \times 9 / 400{,}000 = 23.1$ ms. ✅
+
+3. **CPU share.** SPI: $20 \times 0.910 = 18.2$ ms a second, 1.8 percent. I2C: $20 \times 23.1 = 462$ ms, 46.2 percent. ✅
+
+4. **The design decision.** SPI wins by 25 times. If the I2C display must stay, send only the changed pages: two of the eight pages are 256 bytes, a quarter of the time. ✅
+
+5. **Answer and check.** <span data-check="0.910" data-unit="ms" data-label="One screen on SPI" /> <span data-check="23.1" data-unit="ms" data-label="One screen on I2C" /> <span data-check="1.8" data-unit="%" data-label="CPU share, SPI" /> <span data-check="46.2" data-unit="%" data-label="CPU share, I2C" /> The I2C display could reach only 43 screens a second even with nothing else to do. ✅
+
+</Steps>
+
+</details>
+
+## What You Have Learned
 
 <InArticleAd />
 
