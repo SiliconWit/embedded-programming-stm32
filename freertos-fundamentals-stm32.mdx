@@ -551,6 +551,167 @@ print uxTaskGetStackHighWaterMark(sensor_handle)
 | Deadlock | Two tasks blocked forever | Always acquire mutexes in the same order |
 | Queue overflow | Data lost | Increase queue depth or reduce send rate |
 
+## Exercises
+
+<InArticleAd />
+
+
+The exercises use this lesson's system: a 1 ms tick, stacks counted in 4-byte words, a 10 KB heap, queues of 12-byte `sensor_data_t` items, and `configMAX_SYSCALL_INTERRUPT_PRIORITY` at 5 (0x50 in the 8-bit register). An answer box takes hex (0x...) or decimal.
+
+### Exercise 1: Does the heap hold one more task?
+
+The dashboard gains a task that watches a vibration sensor, also with a 256-word stack. Before you add it, count the heap. With `heap_4`, each allocation carries an 8-byte header and is rounded up to a multiple of 8 bytes.
+
+**Given:**
+- Heap 10,240 bytes
+- Tasks: sensor, display, logger (256 words each) and the idle task (128 words); each task also has a control block (TCB) of 88 bytes, allocated on its own
+- Two queues of 4 items × 12 bytes, each in one block with its 80-byte control structure
+- Two mutexes of 80 bytes each
+
+**Find:** the heap used, the heap free, and how many more 256-word tasks fit.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Tasks.** A 256-word stack is 1,024 bytes, 1,032 with its header. A TCB is $88 + 8 = 96$. Three tasks: $3 \times (1{,}032 + 96) = 3{,}384$. The idle task: $520 + 96 = 616$. ✅
+
+2. **Queues and mutexes.** A queue block is $80 + 48 + 8 = 136$; two make 272. A mutex is $80 + 8 = 88$; two make 176. ✅
+
+3. **Heap used.** $3{,}384 + 616 + 272 + 176 = 4{,}448$ bytes, so $10{,}240 - 4{,}448 = 5{,}792$ free. ✅
+
+4. **More tasks.** One more task needs $1{,}032 + 96 = 1{,}128$ bytes: $5{,}792 / 1{,}128 = 5.1$, so 5 more. ✅
+
+5. **The check in code.** Ask the heap after the scheduler starts:
+
+   ```c
+   size_t free_now = xPortGetFreeHeapSize();          /* about 5792 */
+   size_t lowest   = xPortGetMinimumEverFreeHeapSize();
+   ```
+   The real TCB size depends on the options in `FreeRTOSConfig.h`, so trust this number over the estimate. ✅
+
+6. **Answer and check.** <span data-check="4448" data-unit="bytes" data-tol="0" data-label="Heap used" /> <span data-check="5792" data-unit="bytes" data-tol="0" data-label="Heap free" /> <span data-check="5" data-tol="0" data-label="More 256-word tasks that fit" /> The stacks are 81 percent of the heap used. A smaller stack, set from the high water mark, gains more than any other change. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 2: A sensor task that slips
+
+The sensor task of this lesson reads the BME280 and then calls `vTaskDelay(pdMS_TO_TICKS(500))`. The read with its compensation takes 12 ms. A plant engineer compares an hour of the log with a reference logger and finds readings missing.
+
+**Given:**
+- Tick 1 ms; read and compensation 12 ms; delay 500 ms after each read
+- One hour: 3,600 s; wanted: one reading each 500 ms
+- SysTick clock 72 MHz
+
+**Find:** the real period, the readings in one hour, the readings missing, and the SysTick reload value for the 1 ms tick.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Real period.** The delay starts after the read: $12 + 500 = 512$ ms. ✅
+
+2. **Readings in an hour.** $3{,}600 / 0.512 = 7{,}031$ instead of 7,200: 169 missing, and the timestamps drift by 12 ms each reading. ✅
+
+3. **The fix.** `vTaskDelayUntil()` wakes at fixed times counted from the last wake, whatever the read takes:
+
+   ```c
+   TickType_t last = xTaskGetTickCount();
+   for (;;) {
+       read_and_queue();                                  /* 12 ms */
+       vTaskDelayUntil(&last, pdMS_TO_TICKS(500));        /* exactly 500 ms apart */
+   }
+   ```
+   ✅
+
+4. **SysTick reload.** $72{,}000{,}000 / 1{,}000 - 1 = 71{,}999 = \text{0x1193F}$; the port writes it from `configCPU_CLOCK_HZ` and `configTICK_RATE_HZ`. ✅
+
+5. **Answer and check.** <span data-check="512" data-unit="ms" data-label="Real period" /> <span data-check="7031" data-tol="1" data-label="Readings in one hour" /> <span data-check="169" data-tol="1" data-label="Readings missing" /> <span data-check="71999" data-tol="0.5" data-label="SysTick reload (hex is fine)" /> A 2.3 percent drift matters when the log must line up with a power meter or a second logger. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 3: A queue deep enough for a slow logger
+
+In a later version the logger also writes each reading to an SD card. Once in a while the card takes 1.8 s to finish a write, and the logger takes nothing from its queue during that time. The sensor task sends with a wait of 0, so a full queue loses readings. The same board will later read a vibration sensor 10 times a second.
+
+**Given:**
+- Longest stall 1.8 s
+- Readings: 2 a second now, 10 a second later
+- Item 12 bytes; keep one extra slot as margin
+
+**Find:** the readings that arrive during a stall now and later, and the queue depth and memory for 10 a second.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Now.** $1.8 \times 2 = 3.6$, so 4 readings: the lesson's 4 slots hold them with none to spare. ✅
+
+2. **Later.** $1.8 \times 10 = 18$ readings. ✅
+
+3. **Depth and memory.** 18 plus one margin: 19 slots, $19 \times 12 = 228$ bytes of storage (plus the 80-byte control structure). ✅
+
+4. **The code.** Count what is lost, so a test shows it:
+
+   ```c
+   xLogQueue = xQueueCreate(19, sizeof(sensor_data_t));
+   if (xQueueSend(xLogQueue, &data, 0) != pdTRUE) lost_readings++;
+   ```
+   ✅
+
+5. **Answer and check.** <span data-check="3.6" data-label="Readings during a stall, now" /> <span data-check="18" data-tol="0" data-label="Readings during a stall, later" /> <span data-check="19" data-tol="0" data-label="Queue depth" /> <span data-check="228" data-unit="bytes" data-tol="0" data-label="Queue storage" /> A queue is sized by the longest time its reader stops, multiplied by the rate of its writer. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 4: Priority inversion on the I2C bus
+
+The logger (priority 1) also reads the INA219 over I2C, and it holds the I2C lock for 3 ms. The display task (priority 2) runs 18 ms each time it draws. The sensor task (priority 3) needs the I2C bus within 10 ms of its wake. Compare the worst wait with a binary semaphore as the lock and with a mutex.
+
+```text title="Exercise 4: the three tasks"
+ P3 sensor  : needs I2C, waits
+ P2 display : runs 18 ms
+ P1 logger  : holds I2C for 3 ms
+```
+
+**Given:**
+- Logger holds the lock 3 ms; display runs 18 ms; the sensor task wakes just after the logger took the lock
+- Every 500 ms: sensor 12 ms, display 18 ms; every 1,000 ms: logger 6 ms
+
+**Find:** the sensor task's worst wait with a binary semaphore, with a mutex, and the CPU load of the three tasks.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Binary semaphore.** The display task preempts the logger, so the sensor task waits for the rest of the logger's 3 ms plus all 18 ms of the display: 21 ms. It misses its 10 ms limit. ✅
+
+2. **Mutex.** The logger inherits priority 3, the display task cannot preempt it, and the sensor task waits at most 3 ms. ✅
+
+3. **CPU load.** $12/500 + 18/500 + 6/1{,}000 = 0.024 + 0.036 + 0.006 = 6.6$ percent. The CPU is idle 93 percent of the time; the delay came from the lock, not from a lack of speed. ✅
+
+4. **The code.** One line decides it:
+
+   ```c
+   i2c_mutex = xSemaphoreCreateMutex();    /* not xSemaphoreCreateBinary() */
+   ```
+   ✅
+
+5. **Answer and check.** <span data-check="21" data-unit="ms" data-label="Worst wait, binary semaphore" /> <span data-check="3" data-unit="ms" data-label="Worst wait, mutex" /> <span data-check="6.6" data-unit="%" data-label="CPU load" /> A low load does not prove a task meets its deadline: draw the timeline of who holds what. ✅
+
+</Steps>
+
+</details>
+
 ## What You Have Learned
 
 <InArticleAd />
