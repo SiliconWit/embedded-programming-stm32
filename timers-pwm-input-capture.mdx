@@ -652,7 +652,7 @@ A small rotary valve actuator takes the same pulse widths as the servo (0.5 ms f
 
 **Encoder interface:**
 - Encoder mode counts quadrature signals without the CPU
-- The input filter removes contact bounce
+- The input filter removes electrical spikes. Contact bounce needs no filter here: each bounce counts one step forward and one back
 - Software polling against hardware encoder mode
 </Card>
 
